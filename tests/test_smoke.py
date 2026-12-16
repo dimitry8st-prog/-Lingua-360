@@ -94,3 +94,16 @@ def test_reading_comparison_is_deterministic():
     changed = compare_reading("I am a doctor.", "I am doctor")
     assert changed["accuracy"] == 75
     assert changed["focus_words"] == ["a"]
+
+
+def test_deployed_configuration_rejects_demo():
+    import pytest
+    from app.settings import Settings, DEMO_OWNER_PASSWORD
+
+    config = dict(app_env="production", owner_email="qa@example.invalid",
+                  secret_key="s" * 40, owner_password="x" * 24)
+    assert not Settings(**config).local
+    with pytest.raises(ValueError):
+        Settings(**{**config, "owner_password": DEMO_OWNER_PASSWORD})
+    with pytest.raises(ValueError):
+        Settings(**{**config, "secret_key": ""})
