@@ -107,3 +107,24 @@ def test_deployed_configuration_rejects_demo():
         Settings(**{**config, "owner_password": DEMO_OWNER_PASSWORD})
     with pytest.raises(ValueError):
         Settings(**{**config, "secret_key": ""})
+
+
+def test_voice_limit_and_private_playback():
+    from app.settings import settings
+
+    with TestClient(app) as client:
+        auth = client.post("/api/auth/login", json={"email": settings.owner_email, "password": settings.owner_password})
+        headers = {"Authorization": "Bearer " + auth.json()["token"]}
+        url = "/api/voice?language=English"
+        for content, mime, status in [(b"", "audio/webm", 422), (b"text", "text/html", 415),
+                                      (bytes(10 * 1024 * 1024 + 1), "audio/webm", 413)]:
+            assert client.post(url, headers=headers, files={"audio": ("input", content, mime)}).status_code == status
+        saved = client.post(url, headers=headers, files={"audio": ("input", b"sample", "audio/webm; codecs=opus")})
+        assert saved.status_code == 200
+        path = "/api/voice/" + str(saved.json()["id"])
+        assert client.get(path + "/file").status_code == 401
+        result = client.get(path + "/file", headers=headers)
+        assert result.headers["cache-control"] == "no-store"
+        assert result.headers["x-content-type-options"] == "nosniff"
+        assert client.delete(path, headers=headers).is_success
+        assert client.get(path + "/file", headers=headers).status_code == 404
