@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -278,10 +279,22 @@ async def upload_voice(language: str, audio: UploadFile = File(...), user=Depend
         raise HTTPException(415, "Неподдерживаемый формат записи")
     content = await read_recording(audio)
     filename = f"{user['id']}_{secrets.token_hex(8)}{suffix}"
-    (settings.voice_path / filename).write_bytes(content)
-    with connection() as db:
-        cur = db.execute("INSERT INTO voice_records(user_id,language,filename,content_type,created_at) VALUES(?,?,?,?,?)",
-                         (user["id"], language, filename, media_type, utcnow()))
+    path = settings.voice_path / filename
+    created = False
+    try:
+        with path.open("xb") as stream:
+            created = True
+            stream.write(content)
+        with connection() as db:
+            cur = db.execute("INSERT INTO voice_records(user_id,language,filename,content_type,created_at) VALUES(?,?,?,?,?)",
+                             (user["id"], language, filename, media_type, utcnow()))
+    except (OSError, sqlite3.Error):
+        if created:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.error("Uncommitted recording cleanup failed. Storage reconciliation required.")
+        raise HTTPException(503, "Не удалось сохранить аудио") from None
     return {"id": cur.lastrowid, "filename": filename, "size": len(content)}
 
 
@@ -300,7 +313,10 @@ def voice_file(voice_id: int, user=Depends(current_user)):
     media_type = (row["content_type"] or "").split(";")[0].strip().lower()
     if media_type not in VOICE_FORMATS:
         raise HTTPException(415, "Неподдерживаемый формат записи")
-    return FileResponse(settings.voice_path / row["filename"], media_type=media_type,
+    path = settings.voice_path / row["filename"]
+    if not path.is_file():
+        raise HTTPException(404, "Аудиофайл отсутствует")
+    return FileResponse(path, media_type=media_type,
                         headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
 
@@ -311,9 +327,11 @@ def delete_voice(voice_id: int, user=Depends(current_user)):
         if not row:
             raise HTTPException(404, "Запись не найдена")
         db.execute("DELETE FROM voice_records WHERE id=?", (voice_id,))
-    path = settings.voice_path / row["filename"]
-    if path.exists():
-        path.unlink()
+        try:
+            (settings.voice_path / row["filename"]).unlink(missing_ok=True)
+        except OSError:
+            # Exiting before commit keeps the row available for a retry.
+            raise HTTPException(503, "Не удалось удалить аудио. Повторите попытку.") from None
     return {"deleted": True}
 
 

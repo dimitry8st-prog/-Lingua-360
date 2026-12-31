@@ -151,3 +151,43 @@ def test_reading_failures_are_distinct_and_private(monkeypatch, caplog):
                 assert response.status_code == status
                 assert "private-marker" not in response.text
             assert "private-marker" not in caplog.text
+
+
+def test_recording_rollback_and_retry(monkeypatch):
+    from app.settings import settings
+    from app.db import connection
+
+    with TestClient(app) as client:
+        auth = client.post("/api/auth/login", json={"email": settings.owner_email, "password": settings.owner_password})
+        headers = {"Authorization": "Bearer " + auth.json()["token"]}
+
+        def upload():
+            return client.post("/api/voice?language=English", headers=headers,
+                               files={"audio": ("input", b"sample", "audio/webm")})
+
+        before = set(settings.voice_path.iterdir())
+        with connection() as db:
+            db.execute("CREATE TRIGGER fail_upload BEFORE INSERT ON voice_records BEGIN SELECT RAISE(ABORT, 'test'); END")
+        try:
+            assert upload().status_code == 503
+            assert set(settings.voice_path.iterdir()) == before
+        finally:
+            with connection() as db:
+                db.execute("DROP TRIGGER fail_upload")
+        item = upload().json()
+        url = f"/api/voice/{item['id']}"
+        path = settings.voice_path / item["filename"]
+        with monkeypatch.context() as patch:
+            def blocked(*args, **kwargs):
+                raise PermissionError("test")
+            patch.setattr(Path, "unlink", blocked)
+            assert client.delete(url, headers=headers).status_code == 503
+        assert path.is_file()
+        assert client.get(url + "/file", headers=headers).status_code == 200
+        assert client.delete(url, headers=headers).status_code == 200
+        assert not path.exists()
+        missing = upload().json()
+        (settings.voice_path / missing["filename"]).unlink()
+        url = f"/api/voice/{missing['id']}"
+        assert client.get(url + "/file", headers=headers).status_code == 404
+        assert client.delete(url, headers=headers).status_code == 200
