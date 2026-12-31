@@ -143,7 +143,10 @@ async def transcribe(content: bytes, filename: str, content_type: str, expected_
             data=data,
         )
         response.raise_for_status()
-    return response.json().get("text", "").strip()
+    result = response.json()
+    if not isinstance(result, dict) or not isinstance(result.get("text"), str):
+        raise ValueError("Invalid transcription response")
+    return result["text"].strip()
 
 
 async def reference_audio(passage: ReadingPassage, speed: str) -> bytes:
@@ -169,5 +172,7 @@ async def reference_audio(passage: ReadingPassage, speed: str) -> bytes:
             json=payload,
         )
         response.raise_for_status()
+    if not response.content:
+        raise ValueError("Empty reference audio")
     cache_path.write_bytes(response.content)
     return response.content

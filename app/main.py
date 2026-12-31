@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -340,11 +341,11 @@ async def reading_reference(passage_id: str, speed: str = "slow", user=Depends(c
         raise HTTPException(422, "Допустимая скорость: slow или normal")
     try:
         audio = await reference_audio(passage, speed)
-    except httpx.HTTPError:
-        logger.exception("Reference audio request failed for passage=%s", passage_id)
-        raise HTTPException(502, "Не удалось получить эталонное аудио")
-    except RuntimeError as error:
-        raise HTTPException(503, str(error))
+    except (httpx.HTTPError, ValueError) as error:
+        logger.warning("reference_audio failed: %s", type(error).__name__)
+        raise HTTPException(502, "Не удалось получить эталонное аудио") from None
+    except RuntimeError:
+        raise HTTPException(503, "Аудиосервис временно недоступен") from None
     return Response(
         content=audio,
         media_type="audio/mpeg",
@@ -372,11 +373,11 @@ async def analyze_reading(
             content_type,
             passage.text,
         )
-    except httpx.HTTPError:
-        logger.exception("Reading transcription failed for user=%s passage=%s", user["id"], passage_id)
-        raise HTTPException(502, "Не удалось распознать запись. Попробуйте ещё раз в тихом помещении")
-    except RuntimeError as error:
-        raise HTTPException(503, str(error))
+    except (httpx.HTTPError, ValueError) as error:
+        logger.warning("transcribe failed: %s", type(error).__name__)
+        raise HTTPException(502, "Не удалось распознать запись. Попробуйте ещё раз в тихом помещении") from None
+    except RuntimeError:
+        raise HTTPException(503, "Аудиосервис временно недоступен") from None
 
     result = compare_reading(passage.text, transcript)
     logger.info(

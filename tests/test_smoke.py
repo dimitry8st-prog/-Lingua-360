@@ -128,3 +128,26 @@ def test_voice_limit_and_private_playback():
         assert result.headers["x-content-type-options"] == "nosniff"
         assert client.delete(path, headers=headers).is_success
         assert client.get(path + "/file", headers=headers).status_code == 404
+
+
+def test_reading_failures_are_distinct_and_private(monkeypatch, caplog):
+    import httpx
+    from unittest.mock import AsyncMock
+
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email": "demo@lingua.local", "password": "demo123"})
+        headers = {"Authorization": f"Bearer {login.json()['token']}"}
+        for failure, status in [(httpx.ReadTimeout("private-marker"), 502),
+                                (ValueError("private-marker"), 502),
+                                (RuntimeError("private-marker"), 503)]:
+            for name in ("reference_audio", "transcribe"):
+                monkeypatch.setattr(f"app.main.{name}", AsyncMock(side_effect=failure))
+            audio = client.get("/api/reading/reference/sprint-01", headers=headers)
+            analysis = client.post(
+                "/api/reading/analyze", headers=headers, data={"passage_id": "sprint-01"},
+                files={"audio": ("sample.webm", b"synthetic", "audio/webm")},
+            )
+            for response in (audio, analysis):
+                assert response.status_code == status
+                assert "private-marker" not in response.text
+            assert "private-marker" not in caplog.text
