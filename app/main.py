@@ -387,7 +387,7 @@ async def analyze_reading(
     try:
         transcript = await transcribe(
             content,
-            audio.filename or "reading.webm",
+            "reading" + VOICE_FORMATS[content_type],
             content_type,
             passage.text,
         )

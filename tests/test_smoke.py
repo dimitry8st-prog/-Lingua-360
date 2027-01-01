@@ -191,3 +191,22 @@ def test_recording_rollback_and_retry(monkeypatch):
         url = f"/api/voice/{missing['id']}"
         assert client.get(url + "/file", headers=headers).status_code == 404
         assert client.delete(url, headers=headers).status_code == 200
+
+
+def test_reading_does_not_send_original_filename(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+    from app.settings import settings
+
+    transcription = AsyncMock(return_value="Synthetic speech")
+    monkeypatch.setattr("app.main.transcribe", transcription)
+    with TestClient(app) as client:
+        auth = client.post("/api/auth/login", json={"email": settings.owner_email, "password": settings.owner_password})
+        response = client.post(
+            "/api/reading/analyze", headers={"Authorization": "Bearer " + auth.json()["token"]},
+            data={"passage_id": "sprint-01"},
+            files={"audio": ("private-marker.wav", b"synthetic", "audio/webm; codecs=opus")},
+        )
+        assert response.status_code == 200
+        transcription.assert_awaited_once()
+        assert transcription.await_args.args[:3] == (b"synthetic", "reading.webm", "audio/webm")
+        assert "private-marker" not in response.text + caplog.text
