@@ -210,3 +210,33 @@ def test_reading_does_not_send_original_filename(monkeypatch, caplog):
         transcription.assert_awaited_once()
         assert transcription.await_args.args[:3] == (b"synthetic", "reading.webm", "audio/webm")
         assert "private-marker" not in response.text + caplog.text
+
+
+def test_voice_isolation_between_two_authenticated_accounts():
+    from app.db import connection
+    from app.settings import settings
+
+    with TestClient(app) as client:
+        auth = client.post("/api/auth/login", json={"email": settings.owner_email, "password": settings.owner_password})
+        owner = {"Authorization": "Bearer " + auth.json()["token"]}
+        with connection() as db:
+            user = db.execute(
+                "INSERT INTO users(email,password_hash,role,created_at) VALUES(?,?,?,datetime('now'))",
+                ("second@example.invalid", "disabled", "student"),
+            )
+            db.execute("INSERT INTO tokens(token,user_id,created_at) VALUES(?,?,datetime('now'))",
+                       ("second-synthetic", user.lastrowid))
+        other = {"Authorization": "Bearer second-synthetic"}
+        assert client.get("/api/voice", headers=other).json() == []
+        upload = client.post("/api/voice?language=English", headers=owner,
+                             files={"audio": ("sample.webm", b"fixture", "audio/webm")})
+        assert upload.status_code == 200
+        path = "/api/voice/" + str(upload.json()["id"])
+        file = settings.voice_path / upload.json()["filename"]
+        assert client.get("/api/voice", headers=other).json() == []
+        assert client.get(path + "/file", headers=other).status_code == 404
+        assert client.delete(path, headers=other).status_code == 404
+        assert client.get(path + "/file", headers=owner).content == b"fixture"
+        assert client.delete(path, headers=owner).status_code == 200
+        assert not file.exists()
+        assert client.delete(path, headers=owner).status_code == 404
