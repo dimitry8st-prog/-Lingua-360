@@ -93,6 +93,12 @@ def init_db() -> None:
             );
             """
         )
+        if not settings.local:
+            from .settings import DEMO_OWNER_EMAIL, DEMO_OWNER_PASSWORD
+            for account in db.execute("SELECT email, password_hash FROM users"):
+                if (account["email"].lower() == DEMO_OWNER_EMAIL
+                        or verify_password(DEMO_OWNER_PASSWORD, account["password_hash"])):
+                    raise RuntimeError("Demo account detected. Review the database before startup.")
         user = db.execute("SELECT id FROM users WHERE email=?", (settings.owner_email,)).fetchone()
         if not user:
             db.execute(

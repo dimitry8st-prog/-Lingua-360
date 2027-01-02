@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 import secrets
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -251,19 +253,48 @@ def reindex(user=Depends(current_user)):
     return {"status": "indexed", "documents": len(docs), "mode": "local-markdown"}
 
 
+VOICE_FORMATS = {
+    "audio/webm": ".webm", "video/webm": ".webm", "audio/wav": ".wav",
+    "audio/x-wav": ".wav", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/ogg": ".ogg",
+}
+
+
+async def read_recording(audio: UploadFile) -> bytes:
+    limit = 10 * 1024 * 1024
+    content = await audio.read(limit + 1)
+    if not content:
+        raise HTTPException(422, "Запись пустая")
+    if len(content) > limit:
+        raise HTTPException(413, "Файл больше 10 МБ")
+    return content
+
+
 @app.post("/api/voice")
 async def upload_voice(language: str, audio: UploadFile = File(...), user=Depends(current_user)):
     if language not in ("English", "Spanish"):
         raise HTTPException(422, "Неизвестный язык")
-    content = await audio.read()
-    if len(content) > 10 * 1024 * 1024:
-        raise HTTPException(413, "Файл больше 10 МБ")
-    suffix = Path(audio.filename or "recording.webm").suffix or ".webm"
+    media_type = (audio.content_type or "").split(";")[0].strip().lower()
+    suffix = VOICE_FORMATS.get(media_type)
+    if not suffix:
+        raise HTTPException(415, "Неподдерживаемый формат записи")
+    content = await read_recording(audio)
     filename = f"{user['id']}_{secrets.token_hex(8)}{suffix}"
-    (settings.voice_path / filename).write_bytes(content)
-    with connection() as db:
-        cur = db.execute("INSERT INTO voice_records(user_id,language,filename,content_type,created_at) VALUES(?,?,?,?,?)",
-                         (user["id"], language, filename, audio.content_type, utcnow()))
+    path = settings.voice_path / filename
+    created = False
+    try:
+        with path.open("xb") as stream:
+            created = True
+            stream.write(content)
+        with connection() as db:
+            cur = db.execute("INSERT INTO voice_records(user_id,language,filename,content_type,created_at) VALUES(?,?,?,?,?)",
+                             (user["id"], language, filename, media_type, utcnow()))
+    except (OSError, sqlite3.Error):
+        if created:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.error("Uncommitted recording cleanup failed. Storage reconciliation required.")
+        raise HTTPException(503, "Не удалось сохранить аудио") from None
     return {"id": cur.lastrowid, "filename": filename, "size": len(content)}
 
 
@@ -279,7 +310,14 @@ def voice_file(voice_id: int, user=Depends(current_user)):
         row = db.execute("SELECT filename,content_type FROM voice_records WHERE id=? AND user_id=?", (voice_id, user["id"])).fetchone()
     if not row:
         raise HTTPException(404, "Запись не найдена")
-    return FileResponse(settings.voice_path / row["filename"], media_type=row["content_type"] or "audio/webm")
+    media_type = (row["content_type"] or "").split(";")[0].strip().lower()
+    if media_type not in VOICE_FORMATS:
+        raise HTTPException(415, "Неподдерживаемый формат записи")
+    path = settings.voice_path / row["filename"]
+    if not path.is_file():
+        raise HTTPException(404, "Аудиофайл отсутствует")
+    return FileResponse(path, media_type=media_type,
+                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
 
 @app.delete("/api/voice/{voice_id}")
@@ -289,9 +327,11 @@ def delete_voice(voice_id: int, user=Depends(current_user)):
         if not row:
             raise HTTPException(404, "Запись не найдена")
         db.execute("DELETE FROM voice_records WHERE id=?", (voice_id,))
-    path = settings.voice_path / row["filename"]
-    if path.exists():
-        path.unlink()
+        try:
+            (settings.voice_path / row["filename"]).unlink(missing_ok=True)
+        except OSError:
+            # Exiting before commit keeps the row available for a retry.
+            raise HTTPException(503, "Не удалось удалить аудио. Повторите попытку.") from None
     return {"deleted": True}
 
 
@@ -319,11 +359,11 @@ async def reading_reference(passage_id: str, speed: str = "slow", user=Depends(c
         raise HTTPException(422, "Допустимая скорость: slow или normal")
     try:
         audio = await reference_audio(passage, speed)
-    except httpx.HTTPError:
-        logger.exception("Reference audio request failed for passage=%s", passage_id)
-        raise HTTPException(502, "Не удалось получить эталонное аудио")
-    except RuntimeError as error:
-        raise HTTPException(503, str(error))
+    except (httpx.HTTPError, ValueError) as error:
+        logger.warning("reference_audio failed: %s", type(error).__name__)
+        raise HTTPException(502, "Не удалось получить эталонное аудио") from None
+    except RuntimeError:
+        raise HTTPException(503, "Аудиосервис временно недоступен") from None
     return Response(
         content=audio,
         media_type="audio/mpeg",
@@ -340,27 +380,22 @@ async def analyze_reading(
     passage = passage_by_id(passage_id)
     if not passage:
         raise HTTPException(404, "Текст не найден")
-    content_type = (audio.content_type or "").lower()
-    allowed_types = {"audio/webm", "video/webm", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4", "audio/ogg"}
-    if content_type not in allowed_types:
+    content_type = (audio.content_type or "").split(";")[0].strip().lower()
+    if content_type not in VOICE_FORMATS:
         raise HTTPException(415, "Поддерживаются WebM, WAV, MP3, MP4 и OGG")
-    content = await audio.read()
-    if not content:
-        raise HTTPException(422, "Запись пустая")
-    if len(content) > 10 * 1024 * 1024:
-        raise HTTPException(413, "Файл больше 10 МБ")
+    content = await read_recording(audio)
     try:
         transcript = await transcribe(
             content,
-            audio.filename or "reading.webm",
+            "reading" + VOICE_FORMATS[content_type],
             content_type,
             passage.text,
         )
-    except httpx.HTTPError:
-        logger.exception("Reading transcription failed for user=%s passage=%s", user["id"], passage_id)
-        raise HTTPException(502, "Не удалось распознать запись. Попробуйте ещё раз в тихом помещении")
-    except RuntimeError as error:
-        raise HTTPException(503, str(error))
+    except (httpx.HTTPError, ValueError) as error:
+        logger.warning("transcribe failed: %s", type(error).__name__)
+        raise HTTPException(502, "Не удалось распознать запись. Попробуйте ещё раз в тихом помещении") from None
+    except RuntimeError:
+        raise HTTPException(503, "Аудиосервис временно недоступен") from None
 
     result = compare_reading(passage.text, transcript)
     logger.info(
